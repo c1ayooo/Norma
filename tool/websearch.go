@@ -34,9 +34,10 @@ type searchProvider interface {
 type WebSearchConfig struct {
 	// Backend chooses the provider: "ddgs" (DuckDuckGo scrape, no key),
 	// "brave-free" (Brave Search API, needs BraveAPIKey), "tavily" (Tavily
-	// Search API, needs TavilyAPIKey), or "deepseek" (DeepSeek's native search
-	// API, needs DeepSeekAPIKey; DeepSeekBaseURL defaults to the official root).
-	// Empty defaults to "ddgs".
+	// Search API, needs TavilyAPIKey), "keenable" (Keenable Search; keyless
+	// public endpoint, or keyed via KeenableAPIKey), or "deepseek" (DeepSeek's
+	// native search API, needs DeepSeekAPIKey; DeepSeekBaseURL defaults to the
+	// official root). Empty defaults to "ddgs".
 	Backend string
 	// BraveAPIKey authenticates the "brave-free" backend. Required (and only
 	// used) when Backend == "brave-free".
@@ -44,6 +45,14 @@ type WebSearchConfig struct {
 	// TavilyAPIKey authenticates the "tavily" backend. Required (and only
 	// used) when Backend == "tavily".
 	TavilyAPIKey string
+	// KeenableAPIKey optionally authenticates the "keenable" backend. When set,
+	// requests go to the keyed /v1/search endpoint; when empty, the keyless
+	// /v1/search/public endpoint is used (X-Keenable-Title is always sent).
+	// Keenable is opt-in: it is only used when Backend == "keenable".
+	KeenableAPIKey string
+	// KeenableTitle is sent as X-Keenable-Title. Empty defaults to "Norma".
+	// Required by the keyless public endpoint; also sent on the keyed path.
+	KeenableTitle string
 	// DeepSeekBaseURL / DeepSeekAPIKey configure the "deepseek" backend. That
 	// backend calls DeepSeek's dedicated search API (POST /v1/tools/search) with
 	// a Bearer key — no model inference. BaseURL may be the root, a /v1 base, or
@@ -120,6 +129,22 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 			return nil, fmt.Errorf("web_search: backend %q requires a Tavily API key", backend)
 		}
 		return &tavilyProvider{apiKey: key, client: client, endpoint: tavilyEndpoint}, nil
+	case "keenable":
+		title := strings.TrimSpace(cfg.KeenableTitle)
+		if title == "" {
+			title = keenableDefaultTitle
+		}
+		// The title goes into an HTTP header, so reject anything that could
+		// split or corrupt it (CR, LF and other control characters).
+		if strings.IndexFunc(title, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return nil, fmt.Errorf("web_search: Keenable title must not contain control characters or newlines")
+		}
+		key := strings.TrimSpace(cfg.KeenableAPIKey)
+		endpoint := keenablePublicEndpoint
+		if key != "" {
+			endpoint = keenableKeyedEndpoint
+		}
+		return &keenableProvider{apiKey: key, title: title, client: client, endpoint: endpoint}, nil
 	case "deepseek":
 		key := strings.TrimSpace(cfg.DeepSeekAPIKey)
 		if key == "" {
@@ -128,7 +153,7 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 		base := strings.TrimSpace(cfg.DeepSeekBaseURL)
 		return &deepseekProvider{apiKey: key, client: client, endpoint: deepseekSearchURL(base)}, nil
 	default:
-		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", or \"deepseek\")", backend)
+		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", or \"deepseek\")", backend)
 	}
 }
 
@@ -424,11 +449,115 @@ func (p *tavilyProvider) Search(ctx context.Context, query string, limit int) ([
 	return out, nil
 }
 
+const (
+	keenablePublicEndpoint = "https://api.keenable.ai/v1/search/public"
+	keenableKeyedEndpoint  = "https://api.keenable.ai/v1/search"
+	keenableDefaultTitle   = "Norma"
+)
+
+type keenableProvider struct {
+	apiKey   string
+	title    string
+	client   *http.Client
+	endpoint string
+}
+
+func (p *keenableProvider) Name() string { return "keenable" }
+
+func (p *keenableProvider) Search(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+	maxResults := limit
+	if maxResults < 1 {
+		maxResults = 5
+	}
+	if maxResults > 20 {
+		maxResults = 20
+	}
+	body, err := json.Marshal(map[string]any{
+		"query":              query,
+		"mode":               "pro",
+		"max_results":        maxResults,
+		"snippet_max_length": 2000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if p.apiKey != "" {
+		req.Header.Set("X-API-Key", p.apiKey)
+	}
+	if p.title != "" {
+		req.Header.Set("X-Keenable-Title", p.title)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// Keyless calls are rate-limited per IP; pass Retry-After through so
+		// the caller (and the model) knows when to try again.
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			return nil, fmt.Errorf("Keenable Search rate limited (HTTP 429), Retry-After: %s", ra)
+		}
+		return nil, fmt.Errorf("Keenable Search rate limited (HTTP 429)")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Keenable Search returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Snippet string `json:"snippet"`
+		} `json:"results"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("could not parse Keenable Search response: %w", err)
+	}
+	var out []SearchResult
+	for _, r := range payload.Results {
+		if r.URL == "" {
+			continue
+		}
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, SearchResult{
+			Title:       r.Title,
+			URL:         r.URL,
+			Description: r.Snippet,
+			Position:    len(out) + 1,
+		})
+	}
+	return out, nil
+}
+
+// ─── DeepSeek (server-side web search) ───────────────────────────────────────
+// Unlike every other backend here, DeepSeek exposes no search API to call. Its
+// search only exists inside the Anthropic-compatible messages endpoint as the
+// web_search_20250305 *server* tool: we declare the tool, DeepSeek's own model
+// decides to search, DeepSeek's servers run the search, and the hits come back
+// as web_search_tool_result blocks in the same response. So one search here
+// costs one model call, and the queries are chosen server-side rather than by
+// the caller (query below is a search *instruction*, not a literal term).
+//
+// Streaming is mandatory, not a preference: DeepSeek's non-streaming response
+// embeds raw newlines inside JSON string literals, which encoding/json rejects
+// with "invalid character '\n' in string literal". The SSE frames are clean.
 // ─── DeepSeek (native search API) ───────────────────────────────────────────
 // DeepSeek exposes a dedicated search endpoint (POST /v1/tools/search) that
 // returns ranked hits directly, so this backend is a plain HTTP call: no model
 // inference and no per-search tool loop. Bases written for the older
 // Anthropic-compatible messages endpoint are normalized to the same route.
+// (Upstream ships a different deepseek backend that drives the server-side
+// web_search tool through a model call; this fork keeps the direct HTTP
+// implementation — it is what production runs on.)
 
 const (
 	deepseekOfficialBase = "https://api.deepseek.com"
